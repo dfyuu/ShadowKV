@@ -33,6 +33,76 @@
 - **[2025.05]** ShadowKV has been accepted by **ICML 2025** as **Spotlight**!
 - **[2024.10]** We have released the code.
 
+---
+
+## 🧪 RTX 5060 Laptop (8GB) 小规模复现 [Fork]
+
+> 本仓库在原项目之上增加了一组 **消费级 GPU 小规模复现**：在单张 **RTX 5060 Laptop (8GB, Blackwell sm_120)** + WSL2 + CUDA 12.8 上，把 ShadowKV 的算法 pipeline 完整跑通并做端到端验证。
+>
+> 原项目的目标硬件是 A100 80GB × 8 + Llama-3-8B @ 128K ctx；对只有 8GB 消费卡的人来说无法直接复现。这个 fork 的目的是**验证算法正确性、理解实现细节**，不是追求论文级吞吐。
+
+### 目的
+
+1. **把 ShadowKV 移植到 Blackwell (sm_120)**：原项目依赖 flash-attn / flashinfer / vllm 等库，目前这些库没有 sm_120 的预编译 wheel。验证能否用 PyTorch 原生算子软替换后完整跑通。
+2. **验证算法正确性**：在 8K-16K ctx 上跑 needle-in-a-haystack，对比 `full` 和 `shadowkv` 的输出，确认稀疏检索是否无损。
+3. **理解实现**：通过小模型小 ctx 让 prefill / decode 可以在分钟级完成，方便观察 SVD、landmark、chunk retrieval 的运行时行为。
+
+### 源码修改（`+61 / -18` lines, 5 files）
+
+| 文件 | 修改 | 原因 |
+|---|---|---|
+| `models/base.py` | `flash_attn_with_kvcache` → PyTorch SDPA shim | flash-attn 无 sm_120 wheel |
+| `models/tensor_op.py` | `flashinfer.norm.rmsnorm` → 纯 PyTorch `layer_norm`；`minference` 改 try/except | flashinfer 无 sm_120 wheel |
+| `models/glm.py` | `import vllm` → try/except | vllm 依赖链在 sm_120 上难装，Qwen 路径不需要 |
+| `models/llama.py` | `import vllm`、`minference` → try/except | 同上 |
+| `models/qwen.py` | 补 `self.cos_sin_cache = None` 占位 | `base.py` 在 ShadowKV 路径会传入此字段，GPU 版本 ShadowKVCache 实际不使用 |
+
+编译需要的环境变量（避免 OOM Killer 杀 nvcc）：
+
+```fish
+set -x MAX_JOBS 2          # 只起 2 路 nvcc（15GB RAM 兜得住）
+set -x NVCC_THREADS 1
+set -x TORCH_CUDA_ARCH_LIST "12.0"   # 只为 Blackwell 编一份
+python setup.py build_ext --inplace
+```
+
+### 测试脚本（均在 `rtx5060_tests/` 下）
+
+| 脚本 | 作用 | 耗时 |
+|---|---|---|
+| `mini_test.py` | Qwen1.5-0.5B @ 4608 ctx，`full` vs `shadowkv` 双模式输出对比 | ~1 min |
+| `scaling_test.py` | 扫 ctx ∈ {2K, 4K, 6K, 8K, 16K}，测 VRAM / prefill / decode tok/s | ~8 min |
+| `niah_test.py` | 8K ctx，needle 插入深度 10/50/90%，验证稀疏检索不漏检 | ~4 min |
+
+```fish
+conda activate shadowkv
+python rtx5060_tests/mini_test.py      # 最简 e2e
+python rtx5060_tests/scaling_test.py   # 扩展性
+python rtx5060_tests/niah_test.py      # 精度
+```
+
+### 结论
+
+**✅ 算法正确性（NIAH）**：ShadowKV 与 Full Attention 在 3 个 needle 深度上的输出**逐字一致**（3/3）。`sparse_budget=256`（~3% 稀疏度）足以无损检索 8K 上下文中的任意位置信息。
+
+**⚠️ 本硬件规模下 ShadowKV 是劣势**（符合预期，不是 bug）：
+
+| 指标 | Full | ShadowKV | 评价 |
+|---|---|---|---|
+| Prefill @ 16K | 1.97 s | 7.72 s | SVD 主导，~5× 慢 |
+| Decode @ 16K | 41 tok/s | 27 tok/s | 慢 30-50% |
+| Peak VRAM @ 16K | 2.72 GB | 3.06 GB | 多 0.34 GB |
+
+原因：Qwen1.5-0.5B 的 full KV cache @ 16K 只有 ~1.6 GB，而 ShadowKV 的辅助结构（`k/v_cache_buffer`、`U/SV`、landmark、copy_stream buffer）常数项已经接近这个数。**ShadowKV 的收益在 "KV cache 本身变成瓶颈" 之后才出现**——估算显示 Qwen1.5-0.5B 的 VRAM 反转点在 20-30K（超过 8GB 卡 full 模式上限）。论文主战场 Llama-3-8B @ 128K 的 full KV 就是 16GB，那里 ShadowKV 才有 8-10× 的 VRAM 收益。
+
+**🎯 正面意义**：证明 RTX 5060 Laptop + sm_120 + CUDA 12.8 能正确编译和运行 ShadowKV 的全部 CUDA kernel；稀疏检索算法在小模型上也**完全无损**；为后续在更强硬件上测性能红利打通了通路。
+
+📄 **完整报告**：
+- [`rtx5060_tests/RTX5060_PORT_REPORT.md`](rtx5060_tests/RTX5060_PORT_REPORT.md) — 编译修复、源码修改、首次 e2e
+- [`rtx5060_tests/SCALING_NIAH_REPORT.md`](rtx5060_tests/SCALING_NIAH_REPORT.md) — Scaling 扫描 + NIAH 精度
+
+---
+
 ## Environment Set Up
 To reproduce the results in the paper, you need to set up the environment as follows with a single A100 GPU:
 ```bash

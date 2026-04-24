@@ -25,8 +25,14 @@ from transformers import LlamaForCausalLM, LlamaConfig, AutoTokenizer
 from transformers.models.llama.modeling_llama import LlamaDecoderLayer
 transformers.logging.set_verbosity_error()
 
-import vllm
-from minference.configs.model2path import MODEL2PATH
+try:
+    import vllm
+except ImportError:
+    vllm = None  # Llama model may degrade gracefully; not needed for Qwen path
+try:
+    from minference.configs.model2path import MODEL2PATH
+except ImportError:
+    MODEL2PATH = {}
 
 from .tensor_op import layer_norm, apply_rotary_pos_emb, apply_rotary_pos_emb_single, apply_rotary_pos_emb_cuda
 from .prompt_template import Templates, Chat_Templates, Prefix_Templates

@@ -23,10 +23,39 @@ import time
 import gc
 from tqdm import tqdm
 
-from flash_attn import flash_attn_with_kvcache
+# RTX 5060 / Blackwell fallback: flash-attn sm_120 wheels are not widely available yet.
+# Replace flash_attn_with_kvcache with PyTorch's native scaled_dot_product_attention (SDPA).
+# from flash_attn import flash_attn_with_kvcache
 
 from .tensor_op import sample_token, layer_norm, minference_prefill_kernel
 from .kv_cache import KV_Cache, ShadowKVCache, ShadowKVCache_CPU
+
+
+def flash_attn_with_kvcache(q, k_cache, v_cache, causal=True):
+    """SDPA-based replacement for flash_attn.flash_attn_with_kvcache.
+
+    Input layout matches flash-attn: q/k_cache/v_cache are [bsz, seq, n_heads, head_dim].
+    GQA is handled via repeat_interleave on k/v's head dim.
+    Returns [bsz, seq_q, n_heads, head_dim] to match flash-attn's output layout.
+    """
+    # [bsz, seq, n_heads, d] -> [bsz, n_heads, seq, d] for SDPA
+    q_sdpa = q.transpose(1, 2)
+    k_sdpa = k_cache.transpose(1, 2)
+    v_sdpa = v_cache.transpose(1, 2)
+
+    n_q_heads = q_sdpa.size(1)
+    n_kv_heads = k_sdpa.size(1)
+    if n_kv_heads != n_q_heads:
+        assert n_q_heads % n_kv_heads == 0
+        rep = n_q_heads // n_kv_heads
+        k_sdpa = k_sdpa.repeat_interleave(rep, dim=1)
+        v_sdpa = v_sdpa.repeat_interleave(rep, dim=1)
+
+    # For q_len=1 decode, is_causal is irrelevant (single query sees all KV).
+    # For q_len>1 prefill, q_len == kv_len, standard causal mask applies.
+    is_causal = causal and q_sdpa.size(2) > 1
+    attn = F.scaled_dot_product_attention(q_sdpa, k_sdpa, v_sdpa, is_causal=is_causal)
+    return attn.transpose(1, 2).contiguous()
 
 class LLM:
 

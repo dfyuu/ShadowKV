@@ -24,8 +24,13 @@
 import torch
 from torch.nn import functional as F
 
-from flashinfer.norm import rmsnorm
-from minference import vertical_slash_sparse_attention, block_sparse_attention, streaming_forward
+# RTX 5060 / Blackwell fallback: flashinfer's rmsnorm wheel may not ship sm_120 support,
+# so use the pure-PyTorch RMSNorm that the original author left commented in this file.
+# from flashinfer.norm import rmsnorm
+try:
+    from minference import vertical_slash_sparse_attention, block_sparse_attention, streaming_forward
+except ImportError:
+    vertical_slash_sparse_attention = block_sparse_attention = streaming_forward = None
 
 from kernels import shadowkv
 
@@ -34,19 +39,12 @@ def layer_norm(
     eps: float,
     w: torch.Tensor,
 ):
-    return rmsnorm(hidden_states.view(-1, hidden_states.size(-1)), w, eps).view_as(hidden_states)
-
-# def layer_norm(
-#     hidden_states: torch.Tensor,
-#     eps: float,
-#     w: torch.Tensor,
-# ):
-#     input_dtype = hidden_states.dtype
-#     hidden_states = hidden_states.to(torch.float32)
-#     variance = hidden_states.pow(2).mean(-1, keepdim=True)
-#     hidden_states = hidden_states * torch.rsqrt(variance + eps)
-#     hidden_states = w * hidden_states.to(input_dtype)
-#     return hidden_states
+    input_dtype = hidden_states.dtype
+    hidden_states = hidden_states.to(torch.float32)
+    variance = hidden_states.pow(2).mean(-1, keepdim=True)
+    hidden_states = hidden_states * torch.rsqrt(variance + eps)
+    hidden_states = w * hidden_states.to(input_dtype)
+    return hidden_states
 
 
 # copy from https://github.com/microsoft/MInference/blob/main/minference/modules/minference_forward.py

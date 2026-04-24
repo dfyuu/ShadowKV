@@ -143,6 +143,7 @@ class Qwen2(LLM):
         self.norm_weight = hf_model.model.norm.weight.detach().to(self.device)
         self.norm_variance_epsilon = hf_model.model.norm.variance_epsilon
         self.cos_cache, self.sin_cache = self._set_cos_sin_cache(hf_model.model.layers[0].self_attn.rotary_emb.inv_freq.to(self.device))
+        self.cos_sin_cache = None  # unused by GPU ShadowKVCache; rope_func uses cos_cache/sin_cache directly
         self.layers :list[Qwen2Layer] = []
 
         for idx, hf_layer in enumerate(hf_model.model.layers):

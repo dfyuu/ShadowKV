@@ -26,7 +26,10 @@ from transformers.models.llama.modeling_llama import LlamaDecoderLayer
 
 transformers.logging.set_verbosity_error()
 
-import vllm
+try:
+    import vllm
+except ImportError:
+    vllm = None  # GLM model unavailable without vllm; other models (Qwen/Llama) still work
 
 from .tensor_op import layer_norm
 from .prompt_template import Templates, Chat_Templates
